@@ -19,6 +19,7 @@ from .files import (
 from .lgdo_utils import take_table_rows
 from .log import build_log
 from .plot_dict import fill_plot_dict
+from .processes import map_in_processes
 from .pulser_removal import check_pulser_mask, get_pulser_mask
 
 __all__ = [
@@ -33,6 +34,7 @@ __all__ = [
     "get_is_recovering_mask",
     "get_pulser_mask",
     "get_rule_config",
+    "map_in_processes",
     "parse_json_arg",
     "prepare_output_paths",
     "require_config_keys",
