@@ -24,6 +24,7 @@ from ....utils import (
     expand_filelist,
     fill_plot_dict,
     get_pulser_mask,
+    map_in_processes,
     prepare_output_paths,
     require_config_keys,
     require_unique_suffixes,
@@ -81,6 +82,7 @@ def run_aoe_calibration(
     config,
     debug_mode=False,
     override_dict=None,
+    n_processes=1,
 ):
     """Run the A/E calibration and update all output dictionaries.
 
@@ -127,6 +129,10 @@ def run_aoe_calibration(
         Per-detector override parameters passed to
         :meth:`~pygama.pargen.AoE_cal.CalAoE.calibrate`.  With suffixed
         ``params`` entries the override keys must use the suffixed names.
+    n_processes : int
+        Number of ``params`` entries calibrated in parallel, each in its own
+        process (default 1: one after the other). Each entry starts from the
+        operations in *cal_dicts*, without those added by the other entries.
 
     Returns
     -------
@@ -192,7 +198,10 @@ def run_aoe_calibration(
             log.warning("installed pygama does not support use_log_pdf, ignoring")
             use_log_pdf = False
 
-        for name, param_config in config["params"].items():
+        def calibrate(entry):
+            """Calibrate one A/E parameter, on its own copy of the operations."""
+            name, param_config = entry
+            task_cal_dicts = copy.deepcopy(cal_dicts)
             require_config_keys(
                 param_config,
                 ["current_param", "energy_param"],
@@ -206,8 +215,8 @@ def run_aoe_calibration(
 
             if "dt_cut" in param_config and param_config["dt_cut"] is not None:
                 cut_dict = param_config["dt_cut"]["cut"]
-                for tstamp in cal_dicts:
-                    cal_dicts[tstamp].update(cut_dict)
+                for tstamp in task_cal_dicts:
+                    task_cal_dicts[tstamp].update(cut_dict)
 
                 exp = cut_dict[next(iter(cut_dict))]["expression"]
                 for key in cut_dict[next(iter(cut_dict))]["parameters"]:
@@ -229,7 +238,7 @@ def run_aoe_calibration(
             log.info(msg)
 
             aoe = CalAoE(
-                cal_dicts=cal_dicts,
+                cal_dicts=task_cal_dicts,
                 cal_energy_param=config["cal_energy_param"],
                 eres_func=eres_func,
                 pdf=eval(param_config.get("pdf", "aoe_peak")),
@@ -265,7 +274,6 @@ def run_aoe_calibration(
             msg = f"A/E calibration for {name} completed in {time.time() - start:.2f} seconds"
             log.info(msg)
 
-            out_dicts[name] = get_results_dict(aoe)
             aoe_plots = fill_plot_dict(
                 aoe, data, param_config.get("plot_options", None)
             )
@@ -278,8 +286,27 @@ def run_aoe_calibration(
                 ][config["cal_energy_param"]]["eres_linear"]
             except KeyError:
                 aoe.eres_func = {}
-            aoe_objs[name] = copy.deepcopy(aoe)
-            aoe_plot_dict[name] = copy.deepcopy(aoe_plots)
+
+            # operations added or changed by this parameter
+            new_ops = {
+                tstamp: {
+                    key: value
+                    for key, value in ops.items()
+                    if repr(value) != repr(cal_dicts[tstamp].get(key))
+                }
+                for tstamp, ops in task_cal_dicts.items()
+            }
+            return new_ops, get_results_dict(aoe), aoe, aoe_plots
+
+        outputs = map_in_processes(calibrate, config["params"].items(), n_processes)
+        for name, (new_ops, out_dict, aoe, aoe_plots) in zip(
+            config["params"], outputs, strict=True
+        ):
+            for tstamp, ops in new_ops.items():
+                cal_dicts[tstamp].update(ops)
+            out_dicts[name] = out_dict
+            aoe_objs[name] = aoe
+            aoe_plot_dict[name] = aoe_plots
     else:
         out_dicts = {}
         aoe_objs = {}
@@ -357,6 +384,10 @@ def par_geds_hit_aoe() -> None:
         Output path for the A/E hit parameters (JSON/YAML).
     ``--aoe-results`` : str
         Output path for the serialised A/E calibration object (pickle).
+    ``--n-processes`` : int
+        Number of A/E parameters calibrated in parallel, each in its own
+        process (default 1: one after the other). Each process needs about as
+        much memory as the loaded data.
     ``-d`` / ``--debug``
         Enable debug mode for additional diagnostic output.
     """
@@ -401,6 +432,12 @@ def par_geds_hit_aoe() -> None:
     argparser.add_argument("--hit-pars", help="hit_pars", type=str)
     argparser.add_argument("--aoe-results", help="aoe_results", type=str)
 
+    argparser.add_argument(
+        "--n-processes",
+        help="number of A/E parameters calibrated in parallel",
+        type=int,
+        default=1,
+    )
     argparser.add_argument("-d", "--debug", help="debug_mode", action="store_true")
     args = argparser.parse_args()
 
@@ -499,6 +536,7 @@ def par_geds_hit_aoe() -> None:
             kwarg_dict,
             debug_mode=args.debug,
             override_dict=override_dict,
+            n_processes=args.n_processes,
         )
         cal_dict = cal_dict[args.timestamp]
         results_dict = results_dicts[args.timestamp]

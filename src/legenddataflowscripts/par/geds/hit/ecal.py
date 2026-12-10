@@ -28,6 +28,7 @@ from ....utils import (
     convert_dict_np_to_float,
     expand_filelist,
     get_pulser_mask,
+    map_in_processes,
     prepare_output_paths,
     require_config_keys,
 )
@@ -777,6 +778,10 @@ def par_geds_hit_ecal() -> None:
         Output path for the calibration hit parameters (JSON/YAML).
     ``--results-path`` : str
         Output path for the serialised calibration objects (pickle).
+    ``--n-processes`` : int
+        Number of energy parameters calibrated in parallel, each in its own
+        process (default 1: one after the other). Each process needs about as
+        much memory as the loaded data.
     ``-d`` / ``--debug``
         Enable debug mode for additional diagnostic output.
     """
@@ -813,6 +818,12 @@ def par_geds_hit_ecal() -> None:
     argparser.add_argument("--save-path", help="save_path", type=str)
     argparser.add_argument("--results-path", help="results_path", type=str)
 
+    argparser.add_argument(
+        "--n-processes",
+        help="number of energy parameters calibrated in parallel",
+        type=int,
+        default=1,
+    )
     argparser.add_argument("-d", "--debug", help="debug_mode", action="store_true")
     args = argparser.parse_args()
 
@@ -938,13 +949,9 @@ def par_geds_hit_ecal() -> None:
         use_log_pdf = False
     fit_kwargs = {"use_log_pdf": True} if use_log_pdf else {}
 
-    results_dict = {}
-    plot_dict = {}
-    full_object_dict = {}
-
-    for energy_param, cal_energy_param in zip(
-        kwarg_dict["energy_params"], cal_energy_params, strict=False
-    ):
+    def calibrate(params):
+        """Calibrate one energy parameter."""
+        energy_param, cal_energy_param = params
         e_uncal = data.query(selection_string)[energy_param].to_numpy()
 
         if len(e_uncal) > 0:
@@ -977,36 +984,36 @@ def par_geds_hit_ecal() -> None:
                 offset_cfg = hit_dict[offset_cfg]
             guess[0] = offset_cfg["parameters"]["a"]
 
-        full_object_dict[cal_energy_param] = HPGeCalibration(
+        ecal = HPGeCalibration(
             energy_param,
             glines,
             guess,
             kwarg_dict.get("deg", 0),
             debug_mode=kwarg_dict.get("debug_mode", False) | args.debug,
         )
-        full_object_dict[cal_energy_param].hpge_get_energy_peaks(
+        ecal.hpge_get_energy_peaks(
             e_uncal, etol_kev=5 if args.det_status == "on" else 20
         )
-        if 2614.511 not in full_object_dict[cal_energy_param].peaks_kev:
-            full_object_dict[cal_energy_param] = HPGeCalibration(
+        if 2614.511 not in ecal.peaks_kev:
+            ecal = HPGeCalibration(
                 energy_param,
                 glines,
                 guess,
                 kwarg_dict.get("deg", 0),
                 debug_mode=kwarg_dict.get("debug_mode", False),
             )
-            full_object_dict[cal_energy_param].hpge_get_energy_peaks(
+            ecal.hpge_get_energy_peaks(
                 e_uncal, etol_kev=5 if args.det_status == "on" else 30, n_sigma=2
             )
-        got_peaks_kev = full_object_dict[cal_energy_param].peaks_kev.copy()
+        got_peaks_kev = ecal.peaks_kev.copy()
         if args.det_status != "on":
-            full_object_dict[cal_energy_param].hpge_cal_energy_peak_tops(
+            ecal.hpge_cal_energy_peak_tops(
                 e_uncal,
                 peaks_kev=got_peaks_kev,
                 update_cal_pars=True,
                 allowed_p_val=0,
             )
-        full_object_dict[cal_energy_param].hpge_fit_energy_peaks(
+        ecal.hpge_fit_energy_peaks(
             e_uncal,
             peaks_kev=[2614.511],
             peak_pars=pk_pars,
@@ -1017,7 +1024,7 @@ def par_geds_hit_ecal() -> None:
             bin_width_kev=0.5,
             **fit_kwargs,
         )
-        full_object_dict[cal_energy_param].hpge_fit_energy_peaks(
+        ecal.hpge_fit_energy_peaks(
             e_uncal,
             peaks_kev=got_peaks_kev,
             peak_pars=pk_pars,
@@ -1029,11 +1036,11 @@ def par_geds_hit_ecal() -> None:
             **fit_kwargs,
         )
 
-        full_object_dict[cal_energy_param].get_energy_res_curve(
+        ecal.get_energy_res_curve(
             FWHMLinear,
             interp_energy_kev={"Qbb": 2039.0},
         )
-        full_object_dict[cal_energy_param].get_energy_res_curve(
+        ecal.get_energy_res_curve(
             FWHMQuadratic,
             interp_energy_kev={"Qbb": 2039.0},
         )
@@ -1051,74 +1058,72 @@ def par_geds_hit_ecal() -> None:
         if len(data) < len(energy):
             energy = energy[: len(data)]
 
-        data[cal_energy_param] = nb_poly(
-            energy, full_object_dict[cal_energy_param].pars
-        )
+        data[cal_energy_param] = nb_poly(energy, ecal.pars)
 
-        results_dict[cal_energy_param] = get_results_dict(
-            full_object_dict[cal_energy_param], data, cal_energy_param, selection_string
-        )
+        results = get_results_dict(ecal, data, cal_energy_param, selection_string)
+        pars = ecal.gen_pars_dict()
 
-        hit_dict.update(
-            {cal_energy_param: full_object_dict[cal_energy_param].gen_pars_dict()}
-        )
+        param_plot_dict = {}
+        if args.plot_path and ~np.isnan(ecal.pars).all():
+            param_plot_dict["fwhm_fit"] = ecal.plot_eres_fit(e_uncal)
+            param_plot_dict["cal_fit"] = ecal.plot_cal_fit(e_uncal)
+            param_plot_dict["peak_fits"] = ecal.plot_fits(e_uncal)
 
-        if args.plot_path:
-            param_plot_dict = {}
-            if ~np.isnan(full_object_dict[cal_energy_param].pars).all():
-                param_plot_dict["fwhm_fit"] = full_object_dict[
-                    cal_energy_param
-                ].plot_eres_fit(e_uncal)
-                param_plot_dict["cal_fit"] = full_object_dict[
-                    cal_energy_param
-                ].plot_cal_fit(e_uncal)
-                param_plot_dict["peak_fits"] = full_object_dict[
-                    cal_energy_param
-                ].plot_fits(e_uncal)
+            if "plot_options" in kwarg_dict:
+                for key, item in kwarg_dict["plot_options"].items():
+                    if item["options"] is not None:
+                        param_plot_dict[key] = item["function"](
+                            data,
+                            cal_energy_param,
+                            selection_string,
+                            **item["options"],
+                        )
+                    else:
+                        param_plot_dict[key] = item["function"](
+                            data,
+                            cal_energy_param,
+                            selection_string,
+                        )
 
-                if "plot_options" in kwarg_dict:
-                    for key, item in kwarg_dict["plot_options"].items():
-                        if item["options"] is not None:
-                            param_plot_dict[key] = item["function"](
-                                data,
-                                cal_energy_param,
-                                selection_string,
-                                **item["options"],
-                            )
-                        else:
-                            param_plot_dict[key] = item["function"](
-                                data,
-                                cal_energy_param,
-                                selection_string,
-                            )
-            plot_dict[cal_energy_param] = param_plot_dict
-
-        for peak_dict in (
-            full_object_dict[cal_energy_param]
-            .results["hpge_fit_energy_peaks_1"]["peak_parameters"]
-            .values()
-        ):
+        for peak_dict in ecal.results["hpge_fit_energy_peaks_1"][
+            "peak_parameters"
+        ].values():
             peak_dict["function"] = peak_dict["function"].name
             peak_dict["parameters"] = peak_dict["parameters"].to_dict()
             peak_dict["uncertainties"] = peak_dict["uncertainties"].to_dict()
-        for peak_dict in (
-            full_object_dict[cal_energy_param]
-            .results["hpge_fit_energy_peaks"]["peak_parameters"]
-            .values()
-        ):
+        for peak_dict in ecal.results["hpge_fit_energy_peaks"][
+            "peak_parameters"
+        ].values():
             peak_dict["function"] = peak_dict["function"].name
             peak_dict["parameters"] = peak_dict["parameters"].to_dict()
             peak_dict["uncertainties"] = peak_dict["uncertainties"].to_dict()
 
         if args.det_status != "on":
-            for peak_dict in (
-                full_object_dict[cal_energy_param]
-                .results["hpge_cal_energy_peak_tops"]["peak_parameters"]
-                .values()
-            ):
+            for peak_dict in ecal.results["hpge_cal_energy_peak_tops"][
+                "peak_parameters"
+            ].values():
                 peak_dict["function"] = peak_dict["function"].name
                 peak_dict["parameters"] = peak_dict["parameters"].to_dict()
                 peak_dict["uncertainties"] = peak_dict["uncertainties"].to_dict()
+
+        return ecal, results, pars, param_plot_dict
+
+    results_dict = {}
+    plot_dict = {}
+    full_object_dict = {}
+    outputs = map_in_processes(
+        calibrate,
+        zip(kwarg_dict["energy_params"], cal_energy_params, strict=False),
+        args.n_processes,
+    )
+    for cal_energy_param, (ecal, results, pars, param_plot_dict) in zip(
+        cal_energy_params, outputs, strict=False
+    ):
+        full_object_dict[cal_energy_param] = ecal
+        results_dict[cal_energy_param] = results
+        hit_dict.update({cal_energy_param: pars})
+        if args.plot_path:
+            plot_dict[cal_energy_param] = param_plot_dict
 
     if "copy_calibration" in kwarg_dict:
         for cal_par, copy_dict in kwarg_dict["copy_calibration"].items():

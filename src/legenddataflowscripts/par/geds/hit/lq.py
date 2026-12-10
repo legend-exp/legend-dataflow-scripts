@@ -26,6 +26,7 @@ from ....utils import (
     expand_filelist,
     fill_plot_dict,
     get_pulser_mask,
+    map_in_processes,
     prepare_output_paths,
     require_config_keys,
     require_unique_suffixes,
@@ -175,7 +176,7 @@ def run_lq_calibration(
     plot_dicts,
     configs,
     debug_mode=False,
-    # gen_plots=True,
+    n_processes=1,
 ):
     """Run the LQ calibration and update all output dictionaries.
 
@@ -212,6 +213,10 @@ def run_lq_calibration(
         ``use_log_pdf`` support (silently ignored otherwise).
     debug_mode : bool
         Activates additional diagnostic output.  Defaults to ``False``.
+    n_processes : int
+        Number of ``params`` entries calibrated in parallel, each in its own
+        process (default 1: one after the other). Each entry starts from the
+        operations in *cal_dicts*, without those added by the other entries.
 
     Returns
     -------
@@ -270,7 +275,9 @@ def run_lq_calibration(
                 def eres_func(x):
                     return x * np.nan
 
-        for name, param_config in configs["params"].items():
+        def calibrate(entry):
+            """Calibrate one LQ parameter, on its own copy of the operations."""
+            name, param_config = entry
             require_config_keys(
                 param_config,
                 ["lq_param", "energy_param"],
@@ -285,9 +292,9 @@ def run_lq_calibration(
             msg = f"starting lq calibration for {name}"
             log.info(msg)
             start = time.time()
-            cal_dicts, out_dict, lq_plots, lq_obj = lq_calibration(
+            task_cal_dicts, out_dict, lq_plots, lq_obj = lq_calibration(
                 data,
-                cal_dicts=cal_dicts,
+                cal_dicts=copy.deepcopy(cal_dicts),
                 energy_param=param_config["energy_param"],
                 cal_energy_param=configs["cal_energy_param"],
                 dt_param=param_config.get("dt_param", "dt_eff"),
@@ -311,9 +318,27 @@ def run_lq_calibration(
                 lq_obj.eres_func = {}
             for panel in getattr(lq_obj, "gauss_trends_hist", []):
                 panel.pop("model", None)  # nested fit func, can't pickle
+
+            # operations added or changed by this parameter
+            new_ops = {
+                tstamp: {
+                    key: value
+                    for key, value in ops.items()
+                    if repr(value) != repr(cal_dicts[tstamp].get(key))
+                }
+                for tstamp, ops in task_cal_dicts.items()
+            }
+            return new_ops, out_dict, lq_obj, lq_plots
+
+        outputs = map_in_processes(calibrate, configs["params"].items(), n_processes)
+        for name, (new_ops, out_dict, lq_obj, lq_plots) in zip(
+            configs["params"], outputs, strict=True
+        ):
+            for tstamp, ops in new_ops.items():
+                cal_dicts[tstamp].update(ops)
             out_dicts[name] = out_dict
-            lq_objs[name] = copy.deepcopy(lq_obj)
-            lq_plot_dict[name] = copy.deepcopy(lq_plots)
+            lq_objs[name] = lq_obj
+            lq_plot_dict[name] = lq_plots
     else:
         out_dicts = {}
         lq_objs = {}
@@ -387,6 +412,10 @@ def par_geds_hit_lq() -> None:
         Output path for the LQ hit parameters (JSON/YAML).
     ``--lq-results`` : str
         Output path for the serialised LQ calibration object (pickle).
+    ``--n-processes`` : int
+        Number of LQ parameters calibrated in parallel, each in its own
+        process (default 1: one after the other). Each process needs about as
+        much memory as the loaded data.
     ``-d`` / ``--debug``
         Enable debug mode for additional diagnostic output.
     """
@@ -425,6 +454,12 @@ def par_geds_hit_lq() -> None:
     argparser.add_argument("--hit-pars", help="hit_pars", type=str)
     argparser.add_argument("--lq-results", help="lq_results", type=str)
 
+    argparser.add_argument(
+        "--n-processes",
+        help="number of LQ parameters calibrated in parallel",
+        type=int,
+        default=1,
+    )
     argparser.add_argument("-d", "--debug", help="debug_mode", action="store_true")
     args = argparser.parse_args()
 
@@ -507,6 +542,7 @@ def par_geds_hit_lq() -> None:
             plot_dicts={args.timestamp: plot_dict},
             configs=kwarg_dict,
             debug_mode=args.debug,
+            n_processes=args.n_processes,
         )
         cal_dict = out_dicts[args.timestamp]
         results_dict = results_dicts[args.timestamp]
