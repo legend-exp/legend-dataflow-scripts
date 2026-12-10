@@ -243,7 +243,10 @@ def par_geds_dsp_evtsel() -> None:
     ``--config-file`` : list of str
         Event selection configuration file(s).  Must contain ``run_selection``
         (bool), ``peaks`` (list of keV), ``kev_widths``, ``cut_parameters``,
-        ``n_events``, and ``final_cut_field``.
+        ``n_events``, and ``final_cut_field``.  Optional
+        ``peak_search_max_events`` (int): if set, the rough energy calibration
+        uses at most this many events above 200 ADC, drawn at random with a
+        fixed seed.  Unset by default: all events are used.
     ``--log-config`` : str, optional
         Logging configuration file.
     ``--raw-table-name`` : str
@@ -369,6 +372,15 @@ def par_geds_dsp_evtsel() -> None:
         else:
             E_uncal = tb[energy_field].nda
             E_uncal = E_uncal[E_uncal > 200]
+            max_events = peak_dict.get("peak_search_max_events")
+            if max_events is not None and len(E_uncal) > max_events:
+                msg = (
+                    f"using a random sample of {max_events} out of "
+                    f"{len(E_uncal)} events for the rough peak search"
+                )
+                log.debug(msg)
+                rng = np.random.default_rng(0)
+                E_uncal = rng.choice(E_uncal, max_events, replace=False)
             guess_keV = 2620 / np.nanpercentile(E_uncal, 99)  # usual simple guess
 
             # daqenergy is an int so use integer binning (dx used to be bugged as output so switched to nbins)
