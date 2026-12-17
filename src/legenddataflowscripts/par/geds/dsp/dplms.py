@@ -15,7 +15,7 @@ from pygama.pargen.data_cleaning import generate_cuts
 from pygama.pargen.dplms_ge_dict import dplms_ge_dict
 from pygama.pargen.dsp_optimize import run_one_dsp
 
-from ....utils import (
+from legenddataflowscripts.utils import (
     build_log,
     check_input_files,
     convert_dict_np_to_float,
@@ -224,7 +224,12 @@ def par_geds_dsp_dplms() -> None:
         else:
             inplot_dict = {}
 
+    # merge, don't replace: out_dict["ctc_params"] must not clobber
+    # corrections fitted upstream (e.g. by par-geds-dsp-eopt)
+    existing_ctc_params = db_dict.get("ctc_params", {})
     db_dict.update(out_dict)
+    if "ctc_params" in out_dict and existing_ctc_params:
+        db_dict["ctc_params"] = {**existing_ctc_params, **out_dict["ctc_params"]}
 
     lh5.write(
         Table(col_dict={"dplms": dplms_pars}),
