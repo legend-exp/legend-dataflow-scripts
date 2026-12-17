@@ -224,8 +224,6 @@ def par_geds_dsp_dplms() -> None:
         else:
             inplot_dict = {}
 
-    # merge, don't replace: out_dict["ctc_params"] must not clobber
-    # corrections fitted upstream (e.g. by par-geds-dsp-eopt)
     existing_ctc_params = db_dict.get("ctc_params", {})
     db_dict.update(out_dict)
     if "ctc_params" in out_dict and existing_ctc_params:
